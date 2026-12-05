@@ -1,0 +1,24 @@
+[Unit]
+Description=Podlodka NotebookLM Telegram bot
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=45
+ExecStart=/usr/bin/podman run --rm --replace --pull=never --name podlodka-notebook-bot \
+  --memory=224m --memory-swap=448m \
+  --env-file=/opt/podlodka-notebook-bot/config/bot.env \
+  --env=PODLODKA_CATALOG=/data/catalog.json \
+  --env=PODLODKA_LIMITS_DB=/state/usage/limits.sqlite3 \
+  --env=NOTEBOOKLM_PROFILE=personal \
+  --volume=/opt/podlodka-notebook-bot/data:/data:ro \
+  --volume=/opt/podlodka-notebook-bot/state/notebooklm:/state/notebooklm \
+  --volume=/opt/podlodka-notebook-bot/state/usage:/state/usage \
+  localhost/podlodka-notebook-bot:github
+ExecStop=/usr/bin/podman stop --ignore -t 25 podlodka-notebook-bot
+
+[Install]
+WantedBy=multi-user.target

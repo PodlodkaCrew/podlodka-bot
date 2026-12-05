@@ -1,0 +1,36 @@
+services:
+  bot:
+    build:
+      context: .
+      target: runtime
+    restart: unless-stopped
+    env_file: ${PODLODKA_DATA_DIR:-./data}/bot.env
+    environment:
+      PODLODKA_CATALOG: /data/catalog.json
+      PODLODKA_LIMITS_DB: /state/usage/limits.sqlite3
+      NOTEBOOKLM_PROFILE: ${NLM_PROFILE:-personal}
+    volumes:
+      - notebooklm:/state/notebooklm
+      - usage:/state/usage
+      - ${PODLODKA_DATA_DIR:-./data}:/data:ro
+    stop_grace_period: 100s
+
+  login:
+    profiles: [login]
+    build:
+      context: .
+      target: login
+    environment:
+      NOTEBOOKLM_PROFILE: ${NLM_PROFILE:-personal}
+    volumes:
+      - notebooklm:/state/notebooklm
+    ports:
+      - 127.0.0.1:6080:6080
+    networks: [login]
+
+volumes:
+  notebooklm:
+  usage:
+
+networks:
+  login:

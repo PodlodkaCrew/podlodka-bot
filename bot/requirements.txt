@@ -1,0 +1,4 @@
+httpx==0.28.1
+markdown-it-py==4.2.0
+notebooklm-mcp-cli==0.15.8
+python-telegram-bot==22.8

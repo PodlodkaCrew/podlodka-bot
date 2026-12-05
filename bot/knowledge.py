@@ -1,0 +1,138 @@
+"""NotebookLM client and source-backed replies."""
+
+import json
+import re
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from urllib.parse import urlsplit
+from uuid import UUID
+from zoneinfo import ZoneInfo
+
+from notebooklm_tools.cli.utils import get_client
+from notebooklm_tools.core.errors import ClientAuthenticationError
+from notebooklm_tools.services.chat import query
+from notebooklm_tools.services.errors import ServiceError
+from typer import Exit
+
+from .formatting import FormattedAnswer, format_answer
+
+
+NO_EVIDENCE = "Мне не хватило материала в архиве «Подлодки», чтобы уверенно ответить. Попробуй уточнить тему или назвать выпуск."
+INSTRUCTIONS = (
+    "Представь, что отвечаешь в групповом чате подкаста «Подлодка». "
+    "Отвечай на языке вопроса по архиву опубликованных выпусков. "
+    "Выбирай структуру и степень подробности под вопрос: где уместно, ответь коротко. "
+    "Опирайся на источники и цитируй их. Если данных не хватает для уверенного ответа, скажи об этом. "
+    "Используй Markdown, если он помогает читать. "
+    "Если делишь ответ на разделы, начни каждый заголовок с одного эмодзи по теме раздела. "
+    "Если упоминаешь конкретный выпуск, обозначь его как [[episode:496]], подставив реальный номер. "
+    "Бот подставит название со ссылкой, поэтому рядом с меткой не нужно повторять название или номер."
+)
+
+
+class LoginRequired(Exception):
+    """The owner needs to sign in again."""
+
+
+class UsageLimit(Exception):
+    """NotebookLM has reached a request or account limit."""
+
+
+class CatalogUnavailable(Exception):
+    """The catalog has not been installed or has no usable sources."""
+
+
+@dataclass(frozen=True)
+class Episode:
+    number: int
+    title: str
+    url: str
+
+
+@dataclass(frozen=True)
+class Catalog:
+    notebook_id: str
+    sources: dict[str, tuple[Episode, ...]]
+
+    @staticmethod
+    def _notebook_id(data: dict) -> str:
+        url = urlsplit(data["notebook"]["url"])
+        if url.scheme != "https" or url.netloc not in {
+            "notebook.google.com", "notebooklm.google.com"
+        } or not url.path.startswith("/notebook/"):
+            raise ValueError("Invalid notebook URL")
+        return str(UUID(url.path.removeprefix("/notebook/").rstrip("/")))
+
+    @classmethod
+    def read_notebook_url(cls, path: Path) -> str:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            notebook_id = cls._notebook_id(data)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            raise CatalogUnavailable from error
+        return f"https://notebook.google.com/notebook/{notebook_id}"
+
+    @classmethod
+    def read(cls, path: Path) -> "Catalog":
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            notebook_id = cls._notebook_id(data)
+            sources: dict[str, list[Episode]] = {}
+            for entry in data["episodes"].values():
+                url = urlsplit(entry.get("url") or "")
+                if url.scheme != "https" or url.netloc not in {"podlodka.io", "www.podlodka.io"}:
+                    continue
+                title = " ".join(entry["title"].split())
+                title = re.sub(r"^Podlodka\s*[#№]\d+\s*[-–—]\s*", "", title, flags=re.I)
+                if not title:
+                    continue
+                episode = Episode(int(entry["number"]), title[:220], url.geturl())
+                for source in entry["notebook_sources"]:
+                    source_id = str(UUID(source["id"]))
+                    episodes = sources.setdefault(source_id, [])
+                    if episode not in episodes:
+                        episodes.append(episode)
+            if not sources:
+                raise ValueError("No indexed episodes")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            raise CatalogUnavailable from error
+        return cls(notebook_id, {source: tuple(episodes) for source, episodes in sources.items()})
+
+
+def ask_notebook(profile: str, catalog: Catalog, question: str) -> dict:
+    try:
+        # Loading the profile here lets the next question see a new sign-in.
+        client = get_client(profile)
+    except (Exit, ClientAuthenticationError) as error:
+        raise LoginRequired from error
+    try:
+        today = datetime.now(ZoneInfo("Asia/Nicosia")).date()
+        return query(
+            client,
+            catalog.notebook_id,
+            f"{INSTRUCTIONS}\nТекущая дата: {today.isoformat()}.\n\nВопрос участника:\n{question}",
+            source_ids=sorted(catalog.sources),
+            timeout=90,
+            new_conversation=True,
+        )
+    except ServiceError as error:
+        if error.category in {"unauthenticated", "permission_denied"}:
+            raise LoginRequired from error
+        if error.category == "resource_exhausted":
+            raise UsageLimit from error
+        cause = error.__cause__ or error.__context__
+        if isinstance(cause, ClientAuthenticationError):
+            raise LoginRequired from error
+        raise
+    except ClientAuthenticationError as error:
+        raise LoginRequired from error
+    finally:
+        client.close()
+
+
+def render_answer(result: dict, catalog: Catalog) -> FormattedAnswer:
+    episodes = {episode.number: (episode.title, episode.url)
+                for source in catalog.sources.values() for episode in source}
+    answer = format_answer(result.get("answer") or "", episodes)
+    return answer if answer.text.strip() else FormattedAnswer(NO_EVIDENCE)

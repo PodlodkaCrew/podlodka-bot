@@ -1,0 +1,296 @@
+"""Telegram commands and the small in-memory request queue."""
+
+import asyncio
+import logging
+import time
+from contextlib import suppress
+from pathlib import Path
+
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
+from telegram.error import TelegramError
+from telegram.ext import CommandHandler, ContextTypes, MessageHandler, filters
+
+from .formatting import FormattedAnswer, telegram_messages
+from .knowledge import Catalog, CatalogUnavailable, LoginRequired, UsageLimit, ask_notebook, render_answer
+from .limits import Limits
+from .routing import ROUTING_UNAVAILABLE, RouteQuestion, RoutingUnavailable
+
+
+LOG = logging.getLogger(__name__)
+PRIVATE_HELP = (
+    "🎧 Привет! Я помогаю искать по выпускам «Подлодки». В Telegram мы разбираем вопросы вместе в @podlodka.\n\n"
+    "Если удобнее один на один, открой тот же архив в NotebookLM под своим Google-аккаунтом. "
+    "Там можно спросить, был ли выпуск на твою тему, что послушать или что обсуждали в конкретном эпизоде."
+)
+OWNER_HELP = (
+    "🎧 Привет! Спроси меня о любом выпуске или теме из архива. "
+    "Можно начать с «Какой выпуск послушать про RAG?»\n\n/limits — сколько вопросов осталось."
+)
+GROUP_HELP = (
+    "🎧 Помогу найти выпуск или вспомнить, что о теме говорили в «Подлодке». "
+    "Напиши /podlodka@{username} и свой вопрос или ответь на моё сообщение.\n\n"
+    "/limits@{username} — сколько вопросов осталось на сегодня."
+)
+BUSY = "Я пока разбираюсь с другими вопросами. Загляни через минутку 🎧"
+COOLDOWN = "Дай мне полминуты между вопросами, и продолжим 🎧"
+ARCHIVE_PROGRESS = "🎧 Побежал шуршать токенами. Сейчас вернусь!"
+PERSONAL_LIMIT = (
+    "На сегодня твои вопросы в Telegram закончились. После полуночи по Кипру можно будет спрашивать снова. "
+    "А пока тот же архив открыт в NotebookLM."
+)
+SHARED_LIMIT = (
+    "Мы на сегодня израсходовали общий запас вопросов в чате. Он пополнится в полночь по Кипру. "
+    "А прямо сейчас можно спросить в NotebookLM."
+)
+NOTEBOOK_LIMIT = (
+    "У бота закончилась квота NotebookLM. Ты можешь открыть тот же архив под своим Google-аккаунтом "
+    "и продолжить там."
+)
+NOTEBOOK_BUTTON = "🎧 Спросить в NotebookLM"
+ARCHIVE_MAINTENANCE = "⚙️ Архив «Подлодки» сейчас на обслуживании. Загляни чуть позже."
+OWNER_RELOGIN = (
+    "🔑 Боту нужен повторный вход в Google, чтобы снова отвечать по архиву «Подлодки». "
+    "Открой окно входа на сервере и войди под аккаунтом с доступом к Podlodka Episodes."
+)
+
+
+class ArchiveBot:
+    def __init__(self, path: Path, profile: str, chat_ids: set[int], limits: Limits,
+                 route_question: RouteQuestion | None = None):
+        self.path = path
+        self.profile = profile
+        self.chat_ids = chat_ids
+        self.limits = limits
+        self.route_question = route_question
+        self.slot = asyncio.Lock()
+        self.inflight = 0
+        self.recent: dict[int, float] = {}
+        self.login_notified = limits.notified_of_login_failure()
+        self.login_notice_retries: dict[int, float] = {}
+
+    def register(self, application) -> None:
+        private = filters.ChatType.PRIVATE
+        owner = filters.User(user_id=self.limits.owner_ids)
+        application.add_handler(MessageHandler(private & ~owner, self.private_notebook_link))
+        application.add_handler(CommandHandler(["start", "help"], self.help))
+        application.add_handler(CommandHandler("id", self.chat_id))
+        application.add_handler(CommandHandler("limits", self.show_limits))
+        application.add_handler(CommandHandler(["podlodka", "recommend"], self.command))
+        application.add_handler(MessageHandler(private & owner & filters.TEXT & ~filters.COMMAND, self.private_question))
+        application.add_handler(
+            MessageHandler(filters.ChatType.GROUPS & filters.TEXT & filters.REPLY & ~filters.COMMAND, self.reply)
+        )
+
+    async def help(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        message = update.message
+        if message and self.allowed(message):
+            await message.reply_text(self.help_text(message, context), do_quote=True)
+
+    async def chat_id(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if update.message and update.effective_user and update.effective_user.id in self.limits.owner_ids:
+            await update.message.reply_text(str(update.message.chat_id), do_quote=True)
+
+    def allowed(self, message: Message) -> bool:
+        if not message.from_user or message.from_user.is_bot or message.sender_chat is not None:
+            return False
+        if message.chat.type == "private":
+            return message.from_user.id in self.limits.owner_ids
+        return message.chat.type in {"group", "supergroup"} and message.chat_id in self.chat_ids
+
+    @staticmethod
+    def help_text(message: Message, context: ContextTypes.DEFAULT_TYPE) -> str:
+        if message.chat.type == "private":
+            return OWNER_HELP
+        return GROUP_HELP.format(username=context.bot.username)
+
+    @staticmethod
+    async def deliver(message: Message, text: str, *, progress: Message | None = None,
+                      quote: bool = True, **kwargs) -> None:
+        if progress is not None:
+            try:
+                await progress.edit_text(text, **kwargs)
+                return
+            except TelegramError as error:
+                LOG.warning("Could not edit archive progress (%s)", type(error).__name__)
+        await message.reply_text(text, do_quote=quote, **kwargs)
+        if progress is not None:
+            with suppress(TelegramError):
+                await progress.delete()
+
+    async def reply_with_notebook(self, message: Message, text: str, *, quote: bool = True,
+                                  progress: Message | None = None) -> None:
+        try:
+            notebook_url = Catalog.read_notebook_url(self.path)
+        except CatalogUnavailable:
+            LOG.warning("NotebookLM link unavailable in episode catalog")
+            await self.deliver(message, f"{text}\n\nСсылка на архив сейчас недоступна. Загляни чуть позже.",
+                               progress=progress, quote=quote)
+            return
+        button = InlineKeyboardButton(NOTEBOOK_BUTTON, url=notebook_url)
+        await self.deliver(message, text, quote=quote, progress=progress,
+                           reply_markup=InlineKeyboardMarkup([[button]]))
+
+    async def show_limits(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        message = update.message
+        if not message or not self.allowed(message):
+            return
+        personal, shared = self.limits.remaining(message.from_user.id)
+        if personal is None:
+            await message.reply_text(
+                "У тебя нет дневного лимита в боте. Ответы идут за счёт квоты твоего аккаунта в NotebookLM.",
+                do_quote=True,
+            )
+            return
+        reply = f"Твой остаток на сегодня — {personal}. Счётчик обновится в полночь по Кипру."
+        if shared is not None:
+            reply += f" Общий остаток для участников — {shared}."
+        if personal == 0 or shared == 0:
+            await self.reply_with_notebook(message, reply + " А пока можно спросить в NotebookLM.")
+        else:
+            await message.reply_text(reply, do_quote=True)
+
+    async def private_notebook_link(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if update.message:
+            await self.reply_with_notebook(update.message, PRIVATE_HELP, quote=False)
+
+    async def private_question(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if update.message:
+            await self.respond(update.message, context, update.message.text or "")
+
+    async def command(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if update.message:
+            # Keep the original question as typed, apart from the Telegram command.
+            parts = (update.message.text or "").split(maxsplit=1)
+            await self.respond(update.message, context, parts[1] if len(parts) == 2 else "")
+
+    async def reply(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        message = update.message
+        parent = message.reply_to_message if message else None
+        if parent and parent.from_user and parent.from_user.id == context.bot.id:
+            await self.respond(message, context, message.text or "")
+
+    async def respond(self, message: Message, context: ContextTypes.DEFAULT_TYPE, question: str) -> None:
+        if not self.allowed(message):
+            return
+        question = question.strip()
+        if not question:
+            await message.reply_text(self.help_text(message, context), do_quote=True)
+            return
+        if len(question) > 2000:
+            await message.reply_text("Сократи вопрос до 2 000 символов. Можно начать с самого главного.", do_quote=True)
+            return
+        if self.inflight >= 3:
+            await message.reply_text(BUSY, do_quote=True)
+            return
+
+        sender = message.from_user.id
+        now = time.monotonic()
+        self.recent = {user: until for user, until in self.recent.items() if until > now}
+        if sender in self.recent:
+            personal, shared = self.limits.remaining(sender)
+            if personal == 0 or shared == 0:
+                await self.reply_with_notebook(message, PERSONAL_LIMIT if personal == 0 else SHARED_LIMIT)
+            else:
+                await message.reply_text(COOLDOWN, do_quote=True)
+            return
+        self.recent[sender] = now + 30
+        self.inflight += 1
+        link = False
+        progress = None
+        try:
+            try:
+                await asyncio.wait_for(self.slot.acquire(), timeout=60)
+            except TimeoutError:
+                answer = BUSY
+            else:
+                try:
+                    decision = await self.route_question(question) if self.route_question else None
+                    if decision is not None and not decision.archive:
+                        answer = decision.text
+                    else:
+                        budget = self.limits.reserve(message.chat_id, message.message_id, sender)
+                        if budget == "duplicate":
+                            return
+                        if budget == "accepted":
+                            try:
+                                progress = await message.reply_text(ARCHIVE_PROGRESS, do_quote=True)
+                            except TelegramError as error:
+                                LOG.debug("Could not show archive progress (%s)", type(error).__name__)
+                            answer = await self.answer(message, context, question)
+                        else:
+                            answer = PERSONAL_LIMIT if budget == "personal" else SHARED_LIMIT
+                            link = True
+                finally:
+                    self.slot.release()
+        except RoutingUnavailable as error:
+            LOG.warning("OpenAI routing unavailable (%s)", error)
+            answer = ROUTING_UNAVAILABLE
+        except UsageLimit:
+            answer = NOTEBOOK_LIMIT
+            link = True
+        finally:
+            self.inflight -= 1
+        if link:
+            await self.reply_with_notebook(message, answer, progress=progress)
+        else:
+            for part in telegram_messages(answer):
+                await self.deliver(message, part.text, progress=progress, entities=part.entities or None,
+                                   disable_web_page_preview=True)
+                progress = None
+
+    async def answer(self, message: Message, context: ContextTypes.DEFAULT_TYPE, question: str) -> str | FormattedAnswer:
+        started = time.monotonic()
+        indicator = asyncio.create_task(self.typing(message, context))
+        try:
+            catalog = Catalog.read(self.path)
+            result = await asyncio.to_thread(ask_notebook, self.profile, catalog, question)
+            if self.login_notified or self.login_notice_retries:
+                self.limits.clear_login_alerts()
+                self.login_notified.clear()
+                self.login_notice_retries.clear()
+            LOG.info("NotebookLM completed in %.1fs", time.monotonic() - started)
+            return render_answer(result, catalog)
+        except LoginRequired:
+            LOG.warning("NotebookLM login required for the configured profile")
+            if message.chat.type == "private":
+                return OWNER_RELOGIN
+            await self.notify_login_required(context)
+            return ARCHIVE_MAINTENANCE
+        except UsageLimit:
+            LOG.warning("NotebookLM usage limit")
+            raise
+        except CatalogUnavailable:
+            LOG.warning("Episode catalog unavailable")
+            return "Каталог выпусков сейчас не открывается. Попробуй чуть позже."
+        except Exception as error:
+            LOG.warning("NotebookLM query failed (%s)", type(error).__name__)
+            return "На этот раз ответ из архива не пришёл. Попробуй задать вопрос чуть позже."
+        finally:
+            indicator.cancel()
+            with suppress(asyncio.CancelledError):
+                await indicator
+
+    async def notify_login_required(self, context: ContextTypes.DEFAULT_TYPE) -> None:
+        now = time.monotonic()
+        for owner_id in self.limits.owner_ids - self.login_notified:
+            if self.login_notice_retries.get(owner_id, 0) > now:
+                continue
+            try:
+                await context.bot.send_message(chat_id=owner_id, text=OWNER_RELOGIN)
+            except TelegramError as error:
+                self.login_notice_retries[owner_id] = now + 600
+                LOG.warning("NotebookLM login notice could not be sent (%s)", type(error).__name__)
+            else:
+                self.limits.remember_login_alert(owner_id)
+                self.login_notified.add(owner_id)
+
+    @staticmethod
+    async def typing(message: Message, context: ContextTypes.DEFAULT_TYPE) -> None:
+        try:
+            while True:
+                await context.bot.send_chat_action(
+                    message.chat_id, "typing", message_thread_id=message.message_thread_id
+                )
+                await asyncio.sleep(4)
+        except TelegramError:
+            LOG.debug("Telegram typing indicator unavailable")
