@@ -7,6 +7,7 @@ from contextlib import suppress
 from pathlib import Path
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
+from telegram.constants import ParseMode
 from telegram.error import TelegramError
 from telegram.ext import CommandHandler, ContextTypes, MessageHandler, filters
 
@@ -18,9 +19,10 @@ from .routing import ROUTING_UNAVAILABLE, RouteQuestion, RoutingUnavailable
 
 LOG = logging.getLogger(__name__)
 PRIVATE_HELP = (
-    "🎧 Привет! Я помогаю искать по выпускам «Подлодки». В Telegram мы разбираем вопросы вместе в @podlodka.\n\n"
-    "Если удобнее один на один, открой тот же архив в NotebookLM под своим Google-аккаунтом. "
-    "Там можно спросить, был ли выпуск на твою тему, что послушать или что обсуждали в конкретном эпизоде."
+    "Привет! Я бот «Подлодки» 🎧 Помогаю найти выпуск и вспомнить, что мы в нём обсуждали.\n\n"
+    "Спроси меня в чате «Подлодки» — напиши <code>/podlodka@{username}</code> и свой вопрос. "
+    '<a href="https://t.me/podlodka">Перейти в чат</a>\n\n'
+    "Хочешь спросить один на один? Открой наш архив в NotebookLM и задай вопрос там."
 )
 OWNER_HELP = (
     "🎧 Привет! Спроси меня о любом выпуске или теме из архива. "
@@ -118,17 +120,17 @@ class ArchiveBot:
                 await progress.delete()
 
     async def reply_with_notebook(self, message: Message, text: str, *, quote: bool = True,
-                                  progress: Message | None = None) -> None:
+                                  progress: Message | None = None, **kwargs) -> None:
         try:
             notebook_url = Catalog.read_notebook_url(self.path)
         except CatalogUnavailable:
             LOG.warning("NotebookLM link unavailable in episode catalog")
             await self.deliver(message, f"{text}\n\nСсылка на архив сейчас недоступна. Загляни чуть позже.",
-                               progress=progress, quote=quote)
+                               progress=progress, quote=quote, **kwargs)
             return
         button = InlineKeyboardButton(NOTEBOOK_BUTTON, url=notebook_url)
         await self.deliver(message, text, quote=quote, progress=progress,
-                           reply_markup=InlineKeyboardMarkup([[button]]))
+                           reply_markup=InlineKeyboardMarkup([[button]]), **kwargs)
 
     async def show_limits(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         message = update.message
@@ -151,7 +153,10 @@ class ArchiveBot:
 
     async def private_notebook_link(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if update.message:
-            await self.reply_with_notebook(update.message, PRIVATE_HELP, quote=False)
+            await self.reply_with_notebook(
+                update.message, PRIVATE_HELP.format(username=context.bot.username), quote=False,
+                parse_mode=ParseMode.HTML, disable_web_page_preview=True,
+            )
 
     async def private_question(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if update.message:

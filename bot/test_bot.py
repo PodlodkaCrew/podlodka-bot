@@ -480,9 +480,12 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
                 answer.assert_not_awaited()
         self.assertEqual(len(requests), 4)
         for request in requests:
-            self.assertEqual(request["text"], PRIVATE_HELP)
-            self.assertIn("@podlodka", request["text"])
-            self.assertIn("тот же архив", request["text"])
+            self.assertEqual(request["text"], PRIVATE_HELP.format(username=BOT_USER["username"]))
+            self.assertIn("<code>/podlodka@podlodka_test_bot</code>", request["text"])
+            self.assertIn('<a href="https://t.me/podlodka">Перейти в чат</a>', request["text"])
+            self.assertIn("Хочешь спросить один на один?", request["text"])
+            self.assertEqual(request["parse_mode"], "HTML")
+            self.assertTrue(request["link_preview_options"]["is_disabled"])
             button = request["reply_markup"]["inline_keyboard"][0][0]
             self.assertEqual(button["text"], NOTEBOOK_BUTTON)
             self.assertEqual(button["url"], NOTEBOOK_URL)
