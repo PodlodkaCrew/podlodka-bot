@@ -48,8 +48,8 @@ INSTRUCTIONS = """
   справки. Для «что Аня рассказывала про найм?» или «в каких выпусках участвовал Женя?» нужен archive.
 - Выпуски: https://podlodka.io/. Чат: https://t.me/podlodka. Анонсы: https://t.me/podlodkanews.
   @podlodka_ai_bot ищет по опубликованным выпускам через NotebookLM. В группе ему пишут
-  /podlodka@podlodka_ai_bot с вопросом или отвечают на его сообщение. /limits показывает остаток
-  групповых запросов.
+  /podlodka@podlodka_ai_bot с вопросом или отвечают на его сообщение. В чате команды можно также
+  отметить @podlodka_ai_bot обычным тегом. /limits показывает остаток групповых запросов.
 """.strip()
 
 RESPONSE_FORMAT = {
