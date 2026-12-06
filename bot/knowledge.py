@@ -5,6 +5,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 from zoneinfo import ZoneInfo
@@ -19,8 +20,13 @@ from .formatting import FormattedAnswer, format_answer
 
 
 NO_EVIDENCE = "Мне не хватило материала в архиве «Подлодки», чтобы уверенно ответить. Попробуй уточнить тему или назвать выпуск."
+Audience = Literal["public", "team", "private"]
+AUDIENCE_CONTEXT = {
+    "public": "Ты отвечаешь слушателям в публичном чате подкаста «Подлодка».",
+    "team": "Ты отвечаешь ведущим во внутреннем чате подкаста «Подлодка».",
+    "private": "Ты отвечаешь в личном диалоге о подкасте «Подлодка».",
+}
 INSTRUCTIONS = (
-    "Представь, что отвечаешь в групповом чате подкаста «Подлодка». "
     "Отвечай на языке вопроса по архиву опубликованных выпусков. "
     "Выбирай структуру и степень подробности под вопрос: где уместно, ответь коротко. "
     "Опирайся на источники и цитируй их. Если данных не хватает для уверенного ответа, скажи об этом. "
@@ -100,7 +106,7 @@ class Catalog:
         return cls(notebook_id, {source: tuple(episodes) for source, episodes in sources.items()})
 
 
-def ask_notebook(profile: str, catalog: Catalog, question: str) -> dict:
+def ask_notebook(profile: str, catalog: Catalog, question: str, *, audience: Audience = "public") -> dict:
     try:
         # Loading the profile here lets the next question see a new sign-in.
         client = get_client(profile)
@@ -108,10 +114,14 @@ def ask_notebook(profile: str, catalog: Catalog, question: str) -> dict:
         raise LoginRequired from error
     try:
         today = datetime.now(ZoneInfo("Asia/Nicosia")).date()
+        prompt = (
+            f"{AUDIENCE_CONTEXT[audience]} {INSTRUCTIONS}\n"
+            f"Текущая дата: {today.isoformat()}.\n\nВопрос участника:\n{question}"
+        )
         return query(
             client,
             catalog.notebook_id,
-            f"{INSTRUCTIONS}\nТекущая дата: {today.isoformat()}.\n\nВопрос участника:\n{question}",
+            prompt,
             source_ids=sorted(catalog.sources),
             timeout=90,
             new_conversation=True,

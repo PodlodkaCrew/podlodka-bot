@@ -12,7 +12,7 @@ from telegram.error import TelegramError
 from telegram.ext import CommandHandler, ContextTypes, MessageHandler, filters
 
 from .formatting import FormattedAnswer, telegram_messages
-from .knowledge import Catalog, CatalogUnavailable, LoginRequired, UsageLimit, ask_notebook, render_answer
+from .knowledge import Audience, Catalog, CatalogUnavailable, LoginRequired, UsageLimit, ask_notebook, render_answer
 from .limits import Limits
 from .routing import ROUTING_UNAVAILABLE, RouteQuestion, RoutingUnavailable
 
@@ -269,7 +269,12 @@ class ArchiveBot:
         indicator = asyncio.create_task(self.typing(message, context))
         try:
             catalog = Catalog.read(self.path)
-            result = await asyncio.to_thread(ask_notebook, self.profile, catalog, question)
+            audience: Audience = "public"
+            if message.chat.type == "private":
+                audience = "private"
+            elif self.limits.team_chat_id is not None and message.chat_id == self.limits.team_chat_id:
+                audience = "team"
+            result = await asyncio.to_thread(ask_notebook, self.profile, catalog, question, audience=audience)
             if self.login_notified or self.login_notice_retries:
                 self.limits.clear_login_alerts()
                 self.login_notified.clear()

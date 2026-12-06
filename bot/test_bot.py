@@ -168,7 +168,7 @@ class ArchiveTests(unittest.TestCase):
             clock.now.side_effect = lambda zone: datetime(2026, 12, 31, 22, 30, tzinfo=timezone.utc).astimezone(zone)
             ask_notebook("personal", CATALOG, question)
         prompt = query.call_args.args[2]
-        self.assertIn("отвечаешь в групповом чате подкаста", prompt)
+        self.assertIn("отвечаешь слушателям в публичном чате", prompt)
         self.assertIn("Текущая дата: 2027-01-01.", prompt)
         self.assertIn("[[episode:496]]", prompt)
         self.assertIn("начни каждый заголовок с одного эмодзи", prompt)
@@ -347,6 +347,32 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(f"Напиши @{BOT_USER['username']} и свой вопрос", requests[2]["text"])
         self.assertEqual(limits.remaining(MEMBER["id"], FORUM["id"]), (9, 99))
         self.assertEqual(limits.remaining(MEMBER["id"], team_chat["id"]), (39, 199))
+
+    async def test_notebooklm_gets_the_audience_and_original_question(self):
+        team_chat = {"id": -200, "type": "supergroup", "title": "Private Team Name"}
+        owner_chat = {"id": 1, "type": "private"}
+        limits = Limits(self.limits.path, {1}, team_chat_id=team_chat["id"])
+        app, handler, requests = self.application(limits=limits)
+        question = "Сколько было выпусков про AI в этом году?"
+        async with app:
+            with patch.object(handler, "typing", new=AsyncMock()), patch.object(Catalog, "read", return_value=CATALOG), \
+                    patch("bot.knowledge.get_client"), patch("bot.knowledge.query", return_value={"answer": ONE.title}) as query:
+                await app.process_update(self.update(app, f"/podlodka {question}", message_id=1))
+                await app.process_update(self.update(app, f"/podlodka {question}", message_id=2, chat=team_chat))
+                await app.process_update(self.update(app, question, message_id=3, chat=owner_chat, sender={**MEMBER, "id": 1}))
+        audiences = (
+            "Ты отвечаешь слушателям в публичном чате",
+            "Ты отвечаешь ведущим во внутреннем чате",
+            "Ты отвечаешь в личном диалоге",
+        )
+        self.assertEqual(len(requests), 3)
+        for call, audience in zip(query.call_args_list, audiences, strict=True):
+            prompt = call.args[2]
+            self.assertTrue(prompt.startswith(audience))
+            self.assertTrue(prompt.endswith(f"Вопрос участника:\n{question}"))
+            self.assertNotIn(team_chat["title"], prompt)
+            self.assertNotIn(str(team_chat["id"]), prompt)
+            self.assertEqual(call.kwargs["source_ids"], sorted(CATALOG.sources))
 
     async def test_unlisted_chat_never_queries_notebook(self):
         bot = ArchiveBot(Path("unused.json"), "personal", {-10}, self.limits)
