@@ -54,6 +54,8 @@ class Episode:
     number: int
     title: str
     url: str
+    duration_seconds: int | None = None
+    published_year: int | None = None
 
 
 @dataclass(frozen=True)
@@ -93,7 +95,13 @@ class Catalog:
                 title = re.sub(r"^Podlodka\s*[#№]\d+\s*[-–—]\s*", "", title, flags=re.I)
                 if not title:
                     continue
-                episode = Episode(int(entry["number"]), title[:220], url.geturl())
+                duration = entry.get("duration_seconds")
+                year = entry.get("published_year")
+                episode = Episode(
+                    int(entry["number"]), title[:220], url.geturl(),
+                    duration_seconds=duration if type(duration) is int and duration > 0 else None,
+                    published_year=year if type(year) is int and 1900 <= year <= 9999 else None,
+                )
                 for source in entry["notebook_sources"]:
                     source_id = str(UUID(source["id"]))
                     episodes = sources.setdefault(source_id, [])

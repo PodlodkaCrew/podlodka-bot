@@ -5,6 +5,7 @@ import logging
 import time
 from contextlib import suppress
 from pathlib import Path
+from random import choice
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, MessageEntity, Update
 from telegram.constants import ParseMode
@@ -36,7 +37,32 @@ GROUP_HELP = (
 BUSY = "Я пока разбираюсь с другими вопросами. Загляни через минутку 🎧"
 COOLDOWN = "Дай мне полминуты между вопросами, и продолжим 🎧"
 TEAM_COOLDOWN = "Дай мне 10 секунд между вопросами, и продолжим 🎧"
-ARCHIVE_PROGRESS = "🎧 Побежал шуршать токенами. Сейчас вернусь!"
+ARCHIVE_PROGRESS = (
+    "🎧 Побежал шуршать токенами. Сейчас вернусь!",
+    "🤿 Ныряю в архив. Всплыву со ссылками.",
+    "📼 Перематываю «Подлодку» до нужного места.",
+    "🔦 Подсвечиваю тёмные уголки архива.",
+    "📡 Пингую прошлые выпуски. Кто-то должен откликнуться.",
+    "🧭 Сверяюсь с картой подводных холиваров.",
+    "🛟 Выуживаю из архива то самое «мы уже про это говорили».",
+    "🧰 Достаю из архива шестигранник. Сейчас разберёмся.",
+    "🐙 Запускаю поиск в восемь щупалец.",
+    "🎙️ Микрофон на паузу, архив на поиск.",
+    "📚 Листаю наши разговоры. Закладка уже наготове.",
+    "🐟 Закинул вопрос в архив. Жду, что клюнет.",
+)
+EPISODE_PROGRESS = (
+    "🗂️ В архиве {episodes}. Ищу, где мы уже об этом спорили.",
+    "🎧 У меня на борту {episodes}. Сейчас найду подходящее.",
+    "🧭 Прокладываю маршрут по архиву. На карте {episodes}.",
+    "📻 В эфире тишина, а за кулисами {episodes}. Ищу нужный разговор.",
+)
+HOUR_PROGRESS = (
+    "⏳ В архиве примерно {hours} записей. Ищу нужный фрагмент.",
+    "🎚️ Примерно {hours} аудио. Кручу ручку до нужного места.",
+    "🐋 Примерно {hours} разговоров. Сейчас вынырну с ответом.",
+)
+YEAR_PROGRESS = "🕰️ В архиве есть выпуски с {year} года. Отматываю до нужного разговора."
 PERSONAL_LIMIT = (
     "На сегодня твои вопросы в Telegram закончились. После полуночи по Кипру можно будет спрашивать снова. "
     "А пока тот же архив открыт в NotebookLM."
@@ -55,6 +81,36 @@ OWNER_RELOGIN = (
     "🔑 Боту нужен повторный вход в Google, чтобы снова отвечать по архиву «Подлодки». "
     "Открой окно входа на сервере и войди под аккаунтом с доступом к Podlodka Episodes."
 )
+
+
+def russian_count(number: int, forms: tuple[str, str, str]) -> str:
+    if 11 <= number % 100 <= 14:
+        form = forms[2]
+    else:
+        last_digit = number % 10
+        form = forms[0] if last_digit == 1 else forms[1] if 2 <= last_digit <= 4 else forms[2]
+    return f"{number:,}".replace(",", " ") + f" {form}"
+
+
+def archive_progress(catalog: Catalog | None) -> str:
+    lines = list(ARCHIVE_PROGRESS)
+    if catalog is None:
+        return choice(lines)
+
+    episodes = {episode.number: episode for group in catalog.sources.values() for episode in group}
+    values = {"episodes": russian_count(len(episodes), ("выпуск", "выпуска", "выпусков"))}
+    if episodes:
+        lines.extend(EPISODE_PROGRESS)
+    durations = [episode.duration_seconds or 0 for episode in episodes.values()]
+    hours = round(sum(durations) / 3600)
+    if hours and all(durations):
+        values["hours"] = russian_count(hours, ("час", "часа", "часов"))
+        lines.extend(HOUR_PROGRESS)
+    years = [episode.published_year for episode in episodes.values() if episode.published_year]
+    if years:
+        values["year"] = str(min(years))
+        lines.append(YEAR_PROGRESS)
+    return choice(lines).format(**values)
 
 
 class ArchiveBot:
@@ -238,11 +294,14 @@ class ArchiveBot:
                         if budget == "duplicate":
                             return
                         if budget == "accepted":
+                            catalog = None
+                            with suppress(CatalogUnavailable):
+                                catalog = Catalog.read(self.path)
                             try:
-                                progress = await message.reply_text(ARCHIVE_PROGRESS, do_quote=True)
+                                progress = await message.reply_text(archive_progress(catalog), do_quote=True)
                             except TelegramError as error:
                                 LOG.debug("Could not show archive progress (%s)", type(error).__name__)
-                            answer = await self.answer(message, context, question)
+                            answer = await self.answer(message, context, question, catalog=catalog)
                         else:
                             answer = PERSONAL_LIMIT if budget == "personal" else SHARED_LIMIT
                             link = True
@@ -264,11 +323,13 @@ class ArchiveBot:
                                    disable_web_page_preview=True)
                 progress = None
 
-    async def answer(self, message: Message, context: ContextTypes.DEFAULT_TYPE, question: str) -> str | FormattedAnswer:
+    async def answer(self, message: Message, context: ContextTypes.DEFAULT_TYPE, question: str, *,
+                     catalog: Catalog | None = None) -> str | FormattedAnswer:
         started = time.monotonic()
         indicator = asyncio.create_task(self.typing(message, context))
         try:
-            catalog = Catalog.read(self.path)
+            if catalog is None:
+                catalog = Catalog.read(self.path)
             audience: Audience = "public"
             if message.chat.type == "private":
                 audience = "private"

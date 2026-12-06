@@ -13,11 +13,11 @@ from telegram.ext import Application, ExtBot
 from telegram.request import BaseRequest
 from typer import Exit
 
-from bot.export_catalog import export
+from bot.export_catalog import duration_seconds, export
 from bot.formatting import telegram_messages
 from bot.handlers import (
     ARCHIVE_MAINTENANCE, ARCHIVE_PROGRESS, ArchiveBot, NOTEBOOK_BUTTON, NOTEBOOK_LIMIT, OWNER_HELP, OWNER_RELOGIN,
-    PERSONAL_LIMIT, PRIVATE_HELP, SHARED_LIMIT, TEAM_COOLDOWN,
+    HOUR_PROGRESS, PERSONAL_LIMIT, PRIVATE_HELP, SHARED_LIMIT, TEAM_COOLDOWN, archive_progress,
 )
 from bot.knowledge import Catalog, Episode, LoginRequired, NO_EVIDENCE, UsageLimit, ask_notebook, render_answer
 from bot.limits import Limits
@@ -34,6 +34,7 @@ CATALOG = Catalog(NOTEBOOK, {SINGLE: (ONE,), PAIR: (ONE, TWO)})
 FORUM = {"id": -100, "type": "supergroup", "is_forum": True}
 BOT_USER = {"id": 123, "is_bot": True, "first_name": "Podlodka", "username": "podlodka_test_bot"}
 MEMBER = {"id": 41, "is_bot": False, "first_name": "Tester"}
+PROGRESS_MESSAGE = ARCHIVE_PROGRESS[0]
 
 
 class FakeTelegram(BaseRequest):
@@ -66,7 +67,7 @@ class FakeTelegram(BaseRequest):
             else:
                 message_id = self.next_message_id
                 self.next_message_id += 1
-                if params["text"] == ARCHIVE_PROGRESS:
+                if params["text"] == PROGRESS_MESSAGE:
                     self.pending[message_id] = params
                     self.progress.append(params)
                 else:
@@ -140,14 +141,33 @@ class ArchiveTests(unittest.TestCase):
             source.write_text(json.dumps({
                 "notebook": {"url": f"https://notebook.google.com/notebook/{NOTEBOOK}"},
                 "episodes": {
-                    "1": {"number": 1, "title": ONE.title, "url": ONE.url,
+                    "1": {"number": 1, "title": ONE.title, "url": ONE.url, "duration": "01:39:58",
+                          "published_date": "2017-02-26",
                           "transcript": "/local/transcript.txt", "notebook_sources": [{"id": SINGLE}]},
                     "2": {"number": 2, "title": TWO.title, "url": TWO.url, "notebook_sources": []},
                 },
             }))
             self.assertEqual(export(source, target), 1)
-            self.assertEqual(Catalog.read(target), Catalog(NOTEBOOK, {SINGLE: (ONE,)}))
+            expected = Episode(ONE.number, ONE.title, ONE.url, duration_seconds=5998, published_year=2017)
+            self.assertEqual(Catalog.read(target), Catalog(NOTEBOOK, {SINGLE: (expected,)}))
             self.assertNotIn("/local", target.read_text())
+
+    def test_archive_progress_uses_verified_stats_without_counting_duplicate_sources(self):
+        first = Episode(ONE.number, ONE.title, ONE.url, duration_seconds=3600, published_year=2017)
+        second = Episode(TWO.number, TWO.title, TWO.url, duration_seconds=7200, published_year=2018)
+        full = Catalog(NOTEBOOK, {SINGLE: (first,), PAIR: (first, second)})
+        with patch("bot.handlers.choice", side_effect=lambda lines: lines[-1]) as select:
+            self.assertIn("с 2017 года", archive_progress(full))
+            candidates = select.call_args.args[0]
+            self.assertEqual(len(set(candidates)), 20)
+        with patch("bot.handlers.choice", return_value=HOUR_PROGRESS[0]):
+            self.assertIn("3 часа", archive_progress(full))
+        with patch("bot.handlers.choice", side_effect=lambda lines: lines[-1]) as select:
+            self.assertIn("2 выпуска", archive_progress(CATALOG))
+            self.assertFalse(any("{hours}" in line for line in select.call_args.args[0]))
+        for value, expected in ((71, 71), ("61:25", 3685), ("1:02:03", 3723), ("01:65", None), (None, None)):
+            with self.subTest(value=value):
+                self.assertEqual(duration_seconds(value), expected)
 
     def test_notebook_client_is_reloaded_and_uses_a_fresh_conversation(self):
         with patch("bot.knowledge.get_client") as load, patch("bot.knowledge.query") as query:
@@ -268,6 +288,7 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
         self.limits = Limits(Path(folder.name) / "limits.sqlite3", {1})
         self.path = Path(folder.name) / "catalog.json"
         self.path.write_text(json.dumps({"notebook": {"url": NOTEBOOK_URL}}))
+        self.enterContext(patch("bot.handlers.archive_progress", return_value=PROGRESS_MESSAGE))
 
     def test_long_answer_fits_telegram_without_cutting_the_final_paragraph(self):
         opening = "Первая часть " + "🎧" * 1700
@@ -391,7 +412,7 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
                                   chat=SimpleNamespace(type="supergroup"), sender_chat=None)
         with patch.object(bot, "answer", new=AsyncMock(return_value=ONE.url)):
             await bot.respond(message, Mock(), "Посоветуй выпуск")
-        message.reply_text.assert_awaited_once_with(ARCHIVE_PROGRESS, do_quote=True)
+        message.reply_text.assert_awaited_once_with(PROGRESS_MESSAGE, do_quote=True)
         progress.edit_text.assert_awaited_once_with(ONE.url, entities=None, disable_web_page_preview=True)
 
     async def test_failed_progress_edit_replies_to_question_and_cleans_up_status(self):
@@ -462,9 +483,9 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
         app, handler, requests = self.application(transport=transport)
         update = self.update(app, "/podlodka@podlodka_test_bot Посоветуй выпуск")
 
-        async def answer_after_progress(message, context, question):
+        async def answer_after_progress(message, context, question, *, catalog):
             self.assertEqual(len(transport.progress), 1)
-            self.assertEqual(transport.progress[0]["text"], ARCHIVE_PROGRESS)
+            self.assertEqual(transport.progress[0]["text"], PROGRESS_MESSAGE)
             self.assertEqual(transport.progress[0]["message_thread_id"], 12)
             self.assertEqual(requests, [])
             return ONE.url

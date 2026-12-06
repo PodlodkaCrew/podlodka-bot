@@ -4,7 +4,25 @@ import argparse
 import json
 import os
 import tempfile
+from datetime import date
 from pathlib import Path
+
+
+def duration_seconds(value: str | int | None) -> int | None:
+    parts = str(value).strip().split(":")
+    if len(parts) > 3 or not all(part.isascii() and part.isdecimal() for part in parts):
+        return None
+    units = [int(part) for part in parts]
+    if any(unit >= 60 for unit in units[1:]):
+        return None
+    return sum(unit * 60 ** i for i, unit in enumerate(reversed(units))) or None
+
+
+def published_year(value: str | None) -> int | None:
+    try:
+        return date.fromisoformat(value).year if value else None
+    except (TypeError, ValueError):
+        return None
 
 
 def export(source: Path, destination: Path) -> int:
@@ -16,6 +34,8 @@ def export(source: Path, destination: Path) -> int:
             "number": row["number"],
             "title": row["title"],
             "url": row.get("url"),
+            "duration_seconds": duration_seconds(row.get("duration")),
+            "published_year": published_year(row.get("published_date")),
             "notebook_sources": [{"id": ref["id"]} for ref in row["notebook_sources"]],
         }
         for number, row in archive["episodes"].items()
