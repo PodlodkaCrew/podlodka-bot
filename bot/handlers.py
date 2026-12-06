@@ -31,7 +31,7 @@ OWNER_HELP = (
 )
 GROUP_HELP = (
     "🎧 Помогу найти выпуск или вспомнить, что о теме говорили в «Подлодке». "
-    "Напиши @{username} и свой вопрос или ответь на моё сообщение.\n\n"
+    "Напиши @{username} и свой вопрос или используй /podlodka@{username}.\n\n"
     "/limits@{username} — сколько вопросов осталось на сегодня."
 )
 BUSY = "Я пока разбираюсь с другими вопросами. Загляни через минутку 🎧"
@@ -138,7 +138,7 @@ class ArchiveBot:
         application.add_handler(CommandHandler("limits", self.show_limits))
         application.add_handler(CommandHandler(["podlodka", "recommend"], self.command))
         application.add_handler(MessageHandler(private & owner & filters.TEXT & ~filters.COMMAND, self.private_question))
-        addressed = filters.REPLY | filters.Entity(MessageEntity.MENTION) | filters.Entity(MessageEntity.TEXT_MENTION)
+        addressed = filters.Entity(MessageEntity.MENTION) | filters.Entity(MessageEntity.TEXT_MENTION)
         group_text = filters.ChatType.GROUPS & filters.Chat(chat_id=self.chat_ids) & filters.TEXT & ~filters.COMMAND
         application.add_handler(MessageHandler(group_text & addressed, self.group_message))
 
@@ -244,10 +244,6 @@ class ArchiveBot:
             for entity in sorted(mentions, key=lambda mention: mention.offset, reverse=True):
                 del question[2 * entity.offset:2 * (entity.offset + entity.length)]
             await self.respond(message, context, question.decode("utf-16-le").strip(" ,:\t\n"))
-            return
-        parent = message.reply_to_message
-        if parent and parent.from_user and parent.from_user.id == context.bot.id:
-            await self.respond(message, context, message.text)
 
     async def respond(self, message: Message, context: ContextTypes.DEFAULT_TYPE, question: str) -> None:
         if not self.allowed(message):

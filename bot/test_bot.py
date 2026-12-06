@@ -356,7 +356,7 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
                 await app.process_update(self.update(app, "@someone_else", message_id=25, chat=team_chat,
                                                      entities=[{"type": "mention", "offset": 0, "length": 13}]))
                 await app.process_update(self.update(app, f"{question} {tag}", message_id=26,
-                                                     chat=team_chat, reply_to=MEMBER, entities=[entity]))
+                                                     chat=team_chat, reply_to=BOT_USER, entities=[entity]))
                 self.assertEqual([call.args[-1] for call in answer.await_args_list], [question, question])
                 await app.process_update(self.update(app, tag, message_id=27,
                                                      entities=[{"type": "mention", "offset": 0, "length": len(tag)}]))
@@ -563,18 +563,21 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(requests, [])
         self.assertEqual(self.limits.remaining(MEMBER["id"]), (10, 100))
 
-    async def test_group_reply_to_bot_queries_notebook_and_quotes_current_message(self):
-        app, handler, requests = self.application()
+    async def test_plain_replies_to_bot_are_ignored_in_both_groups(self):
+        team_chat = {"id": -200, "type": "supergroup"}
+        limits = Limits(self.limits.path, {1}, team_chat_id=team_chat["id"])
+        route = AsyncMock()
+        app, handler, requests = self.application(limits=limits, route_question=route)
         question = "А есть ещё выпуск про поиск?"
         async with app:
-            with patch.object(handler, "answer", new=AsyncMock(return_value=ONE.url)) as answer:
+            with patch.object(handler, "answer", new=AsyncMock()) as answer:
                 await app.process_update(self.update(app, question, reply_to=BOT_USER))
-                answer.assert_awaited_once()
-                self.assertEqual(answer.await_args.args[-1], question)
-        self.assertEqual(len(requests), 1)
-        self.assertEqual(requests[0]["message_thread_id"], 12)
-        self.assertEqual(requests[0]["reply_parameters"]["message_id"], 24)
-        self.assertEqual(self.limits.remaining(MEMBER["id"]), (9, 99))
+                await app.process_update(self.update(app, question, chat=team_chat, reply_to=BOT_USER))
+                answer.assert_not_awaited()
+        route.assert_not_awaited()
+        self.assertEqual(requests, [])
+        self.assertEqual(limits.remaining(MEMBER["id"], FORUM["id"]), (10, 100))
+        self.assertEqual(limits.remaining(MEMBER["id"], team_chat["id"]), (40, 200))
 
     async def test_visitor_private_commands_and_text_link_to_notebook_without_spending_limit(self):
         app, handler, requests = self.application()
