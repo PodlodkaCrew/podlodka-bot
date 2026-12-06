@@ -30,7 +30,7 @@ OWNER_HELP = (
 )
 GROUP_HELP = (
     "🎧 Помогу найти выпуск или вспомнить, что о теме говорили в «Подлодке». "
-    "Напиши {address} и свой вопрос или ответь на моё сообщение.\n\n"
+    "Напиши @{username} и свой вопрос или ответь на моё сообщение.\n\n"
     "/limits@{username} — сколько вопросов осталось на сегодня."
 )
 BUSY = "Я пока разбираюсь с другими вопросами. Загляни через минутку 🎧"
@@ -82,13 +82,9 @@ class ArchiveBot:
         application.add_handler(CommandHandler("limits", self.show_limits))
         application.add_handler(CommandHandler(["podlodka", "recommend"], self.command))
         application.add_handler(MessageHandler(private & owner & filters.TEXT & ~filters.COMMAND, self.private_question))
-        addressed = filters.REPLY
-        if self.limits.team_chat_id is not None:
-            mentions = filters.Entity(MessageEntity.MENTION) | filters.Entity(MessageEntity.TEXT_MENTION)
-            addressed = addressed | (filters.Chat(chat_id=self.limits.team_chat_id) & mentions)
-        application.add_handler(
-            MessageHandler(filters.ChatType.GROUPS & filters.TEXT & addressed & ~filters.COMMAND, self.group_message)
-        )
+        addressed = filters.REPLY | filters.Entity(MessageEntity.MENTION) | filters.Entity(MessageEntity.TEXT_MENTION)
+        group_text = filters.ChatType.GROUPS & filters.Chat(chat_id=self.chat_ids) & filters.TEXT & ~filters.COMMAND
+        application.add_handler(MessageHandler(group_text & addressed, self.group_message))
 
     async def help(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         message = update.message
@@ -106,12 +102,11 @@ class ArchiveBot:
             return message.from_user.id in self.limits.owner_ids
         return message.chat.type in {"group", "supergroup"} and message.chat_id in self.chat_ids
 
-    def help_text(self, message: Message, context: ContextTypes.DEFAULT_TYPE) -> str:
+    @staticmethod
+    def help_text(message: Message, context: ContextTypes.DEFAULT_TYPE) -> str:
         if message.chat.type == "private":
             return OWNER_HELP
-        username = context.bot.username
-        address = f"@{username}" if message.chat_id == self.limits.team_chat_id else f"/podlodka@{username}"
-        return GROUP_HELP.format(address=address, username=username)
+        return GROUP_HELP.format(username=context.bot.username)
 
     @staticmethod
     async def deliver(message: Message, text: str, *, progress: Message | None = None,
@@ -180,21 +175,20 @@ class ArchiveBot:
         message = update.message
         if not message or not message.text:
             return
-        if message.chat_id == self.limits.team_chat_id:
-            username = f"@{context.bot.username}".casefold()
-            entities = message.parse_entities([MessageEntity.MENTION, MessageEntity.TEXT_MENTION])
-            mentions = [
-                entity for entity, label in entities.items()
-                if (entity.type == MessageEntity.MENTION and label.casefold() == username)
-                or (entity.user and entity.user.id == context.bot.id)
-            ]
-            if mentions:
-                # Telegram entity offsets count UTF-16 code units.
-                question = bytearray(message.text.encode("utf-16-le"))
-                for entity in sorted(mentions, key=lambda mention: mention.offset, reverse=True):
-                    del question[2 * entity.offset:2 * (entity.offset + entity.length)]
-                await self.respond(message, context, question.decode("utf-16-le").strip(" ,:\t\n"))
-                return
+        username = f"@{context.bot.username}".casefold()
+        entities = message.parse_entities([MessageEntity.MENTION, MessageEntity.TEXT_MENTION])
+        mentions = [
+            entity for entity, label in entities.items()
+            if (entity.type == MessageEntity.MENTION and label.casefold() == username)
+            or (entity.user and entity.user.id == context.bot.id)
+        ]
+        if mentions:
+            # Telegram entity offsets count UTF-16 code units.
+            question = bytearray(message.text.encode("utf-16-le"))
+            for entity in sorted(mentions, key=lambda mention: mention.offset, reverse=True):
+                del question[2 * entity.offset:2 * (entity.offset + entity.length)]
+            await self.respond(message, context, question.decode("utf-16-le").strip(" ,:\t\n"))
+            return
         parent = message.reply_to_message
         if parent and parent.from_user and parent.from_user.id == context.bot.id:
             await self.respond(message, context, message.text)

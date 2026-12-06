@@ -320,7 +320,7 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("участников — 199", requests[3]["text"])
         self.assertEqual(limits.remaining(MEMBER["id"], FORUM["id"]), (9, 99))
 
-    async def test_plain_mention_in_team_chat_answers_even_in_a_reply_to_someone_else(self):
+    async def test_plain_mention_works_in_both_allowed_groups(self):
         team_chat = {"id": -200, "type": "supergroup", "is_forum": True}
         limits = Limits(self.limits.path, {1}, team_chat_id=team_chat["id"])
         app, handler, requests = self.application(limits=limits)
@@ -330,19 +330,22 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
         async with app:
             with patch.object(handler, "answer", new=AsyncMock(return_value=ONE.url)) as answer:
                 await app.process_update(self.update(app, f"{question} {tag}", entities=[entity]))
+                await app.process_update(self.update(app, f"{question} {tag}", message_id=28,
+                                                     chat={"id": -300, "type": "supergroup"}, entities=[entity]))
                 await app.process_update(self.update(app, "@someone_else", message_id=25, chat=team_chat,
                                                      entities=[{"type": "mention", "offset": 0, "length": 13}]))
                 await app.process_update(self.update(app, f"{question} {tag}", message_id=26,
                                                      chat=team_chat, reply_to=MEMBER, entities=[entity]))
-                answer.assert_awaited_once()
-                self.assertEqual(answer.await_args.args[-1], question)
-                await app.process_update(self.update(app, tag, message_id=27, chat=team_chat,
+                self.assertEqual([call.args[-1] for call in answer.await_args_list], [question, question])
+                await app.process_update(self.update(app, tag, message_id=27,
                                                      entities=[{"type": "mention", "offset": 0, "length": len(tag)}]))
-                answer.assert_awaited_once()
-        self.assertEqual(len(requests), 2)
-        self.assertEqual(requests[0]["message_thread_id"], 12)
-        self.assertEqual(requests[0]["reply_parameters"]["message_id"], 26)
-        self.assertIn(f"Напиши @{BOT_USER['username']} и свой вопрос", requests[1]["text"])
+                self.assertEqual(answer.await_count, 2)
+        self.assertEqual(len(requests), 3)
+        self.assertEqual(requests[0]["chat_id"], FORUM["id"])
+        self.assertEqual(requests[1]["message_thread_id"], 12)
+        self.assertEqual(requests[1]["reply_parameters"]["message_id"], 26)
+        self.assertIn(f"Напиши @{BOT_USER['username']} и свой вопрос", requests[2]["text"])
+        self.assertEqual(limits.remaining(MEMBER["id"], FORUM["id"]), (9, 99))
         self.assertEqual(limits.remaining(MEMBER["id"], team_chat["id"]), (39, 199))
 
     async def test_unlisted_chat_never_queries_notebook(self):
