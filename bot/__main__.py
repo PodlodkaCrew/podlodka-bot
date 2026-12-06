@@ -38,7 +38,11 @@ def run(*, fallback_token: str | None = None, skip_updates: bool = False) -> Non
         per_user = int(os.environ.get("PODLODKA_DAILY_PER_USER", "10"))
         shared = int(os.environ.get("PODLODKA_DAILY_SHARED", "100"))
         owner_daily = int(os.environ.get("PODLODKA_DAILY_OWNER", "0"))
-        if min(per_user, shared) < 1 or owner_daily < 0:
+        team_chat = os.environ.get("PODLODKA_TEAM_CHAT_ID", "").strip()
+        team_chat_id = int(team_chat) if team_chat else None
+        team_per_user = int(os.environ.get("PODLODKA_TEAM_DAILY_PER_USER", "40"))
+        team_shared = int(os.environ.get("PODLODKA_TEAM_DAILY_SHARED", "200"))
+        if min(per_user, shared, team_per_user, team_shared) < 1 or owner_daily < 0:
             raise ValueError
     except ValueError:
         raise SystemExit(
@@ -48,7 +52,8 @@ def run(*, fallback_token: str | None = None, skip_updates: bool = False) -> Non
     profile = os.environ.get("NOTEBOOKLM_PROFILE", "personal")
     path = Path(os.environ.get("PODLODKA_CATALOG", "bot/data/catalog.json")).expanduser()
     database = Path(os.environ.get("PODLODKA_LIMITS_DB", "bot/data/limits.sqlite3")).expanduser()
-    limits = Limits(database, owner_ids, per_user=per_user, shared=shared, owner_daily=owner_daily)
+    limits = Limits(database, owner_ids, per_user=per_user, shared=shared, owner_daily=owner_daily,
+                    team_chat_id=team_chat_id, team_per_user=team_per_user, team_shared=team_shared)
     openai_key = os.environ.get("PODLODKA_OPENAI_API_KEY", "").strip()
     route_question = OpenAIRouter(openai_key).route if openai_key else None
     application = build_application(token, path, profile, chat_ids, limits, route_question)

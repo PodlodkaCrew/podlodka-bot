@@ -11,12 +11,16 @@ class Limits:
     def __init__(
         self, path: Path, owner_ids: set[int], *, per_user: int = 10, shared: int = 100,
         owner_daily: int = 0, timezone: str = "Asia/Nicosia",
+        team_chat_id: int | None = None, team_per_user: int = 40, team_shared: int = 200,
     ):
         self.path = path
         self.owner_ids = owner_ids
         self.per_user = per_user
         self.shared = shared
         self.owner_daily = owner_daily
+        self.team_chat_id = team_chat_id
+        self.team_per_user = team_per_user
+        self.team_shared = team_shared
         self.timezone = ZoneInfo(timezone)
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with closing(sqlite3.connect(path)) as db, db:
@@ -45,23 +49,31 @@ class Limits:
     def day(self):
         return datetime.now(self.timezone).date()
 
-    def remaining(self, user_id: int) -> tuple[int | None, int | None]:
+    def remaining(self, user_id: int, chat_id: int | None = None) -> tuple[int | None, int | None]:
         with closing(sqlite3.connect(self.path)) as db:
-            return self._remaining(db, user_id, self.day().isoformat())
+            return self._remaining(db, user_id, self.day().isoformat(), chat_id)
 
-    def _remaining(self, db: sqlite3.Connection, user_id: int, day: str) -> tuple[int | None, int | None]:
-        is_owner = user_id in self.owner_ids
-        if is_owner and self.owner_daily == 0:
-            return None, None
-        (used,) = db.execute(
-            "SELECT count(*) FROM requests WHERE day = ? AND user_id = ?", (day, user_id)
-        ).fetchone()
-        if is_owner:
+    def _remaining(self, db: sqlite3.Connection, user_id: int, day: str,
+                   chat_id: int | None) -> tuple[int | None, int | None]:
+        if user_id in self.owner_ids:
+            if self.owner_daily == 0:
+                return None, None
+            (used,) = db.execute(
+                "SELECT count(*) FROM requests WHERE day = ? AND user_id = ?", (day, user_id)
+            ).fetchone()
             return max(0, self.owner_daily - used), None
-        (shared_used,) = db.execute(
-            "SELECT count(*) FROM requests WHERE day = ? AND owner = 0", (day,)
+
+        team = self.team_chat_id is not None and chat_id == self.team_chat_id
+        scope = "chat_id = ?" if team else "chat_id IS NOT ?"
+        used, shared_used = db.execute(
+            f"""
+            SELECT count(*) FILTER (WHERE user_id = ?), count(*) FILTER (WHERE owner = 0)
+            FROM requests WHERE day = ? AND {scope}
+            """,
+            (user_id, day, self.team_chat_id),
         ).fetchone()
-        return max(0, self.per_user - used), max(0, self.shared - shared_used)
+        per_user, shared = (self.team_per_user, self.team_shared) if team else (self.per_user, self.shared)
+        return max(0, per_user - used), max(0, shared - shared_used)
 
     def reserve(self, chat_id: int, message_id: int, user_id: int) -> str:
         today = self.day()
@@ -73,7 +85,7 @@ class Limits:
                 "SELECT 1 FROM requests WHERE chat_id = ? AND message_id = ?", (chat_id, message_id)
             ).fetchone():
                 return "duplicate"
-            personal, shared = self._remaining(db, user_id, day)
+            personal, shared = self._remaining(db, user_id, day, chat_id)
             if personal == 0:
                 return "personal"
             if shared == 0:

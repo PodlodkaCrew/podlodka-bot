@@ -35,6 +35,7 @@ GROUP_HELP = (
 )
 BUSY = "Я пока разбираюсь с другими вопросами. Загляни через минутку 🎧"
 COOLDOWN = "Дай мне полминуты между вопросами, и продолжим 🎧"
+TEAM_COOLDOWN = "Дай мне 10 секунд между вопросами, и продолжим 🎧"
 ARCHIVE_PROGRESS = "🎧 Побежал шуршать токенами. Сейчас вернусь!"
 PERSONAL_LIMIT = (
     "На сегодня твои вопросы в Telegram закончились. После полуночи по Кипру можно будет спрашивать снова. "
@@ -61,12 +62,14 @@ class ArchiveBot:
                  route_question: RouteQuestion | None = None):
         self.path = path
         self.profile = profile
-        self.chat_ids = chat_ids
+        self.chat_ids = set(chat_ids)
+        if limits.team_chat_id is not None:
+            self.chat_ids.add(limits.team_chat_id)
         self.limits = limits
         self.route_question = route_question
         self.slot = asyncio.Lock()
         self.inflight = 0
-        self.recent: dict[int, float] = {}
+        self.recent: dict[tuple[bool, int], float] = {}
         self.login_notified = limits.notified_of_login_failure()
         self.login_notice_retries: dict[int, float] = {}
 
@@ -136,7 +139,7 @@ class ArchiveBot:
         message = update.message
         if not message or not self.allowed(message):
             return
-        personal, shared = self.limits.remaining(message.from_user.id)
+        personal, shared = self.limits.remaining(message.from_user.id, message.chat_id)
         if personal is None:
             await message.reply_text(
                 "У тебя нет дневного лимита в боте. Ответы идут за счёт квоты твоего аккаунта в NotebookLM.",
@@ -189,16 +192,18 @@ class ArchiveBot:
             return
 
         sender = message.from_user.id
+        team = message.chat_id == self.limits.team_chat_id
+        cooldown_key = (team, sender)
         now = time.monotonic()
         self.recent = {user: until for user, until in self.recent.items() if until > now}
-        if sender in self.recent:
-            personal, shared = self.limits.remaining(sender)
+        if cooldown_key in self.recent:
+            personal, shared = self.limits.remaining(sender, message.chat_id)
             if personal == 0 or shared == 0:
                 await self.reply_with_notebook(message, PERSONAL_LIMIT if personal == 0 else SHARED_LIMIT)
             else:
-                await message.reply_text(COOLDOWN, do_quote=True)
+                await message.reply_text(TEAM_COOLDOWN if team else COOLDOWN, do_quote=True)
             return
-        self.recent[sender] = now + 30
+        self.recent[cooldown_key] = now + (10 if team else 30)
         self.inflight += 1
         link = False
         progress = None

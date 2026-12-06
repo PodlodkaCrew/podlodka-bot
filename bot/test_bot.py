@@ -17,7 +17,7 @@ from bot.export_catalog import export
 from bot.formatting import telegram_messages
 from bot.handlers import (
     ARCHIVE_MAINTENANCE, ARCHIVE_PROGRESS, ArchiveBot, NOTEBOOK_BUTTON, NOTEBOOK_LIMIT, OWNER_HELP, OWNER_RELOGIN,
-    PERSONAL_LIMIT, PRIVATE_HELP, SHARED_LIMIT,
+    PERSONAL_LIMIT, PRIVATE_HELP, SHARED_LIMIT, TEAM_COOLDOWN,
 )
 from bot.knowledge import Catalog, Episode, LoginRequired, NO_EVIDENCE, UsageLimit, ask_notebook, render_answer
 from bot.limits import Limits
@@ -245,6 +245,21 @@ class LimitTests(unittest.TestCase):
             self.assertEqual(limits.reserve(-100, 2, 1), "personal")
             self.assertEqual(limits.remaining(2), (10, 100))
 
+    def test_team_budget_is_separate_from_existing_public_usage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "usage.sqlite3"
+            Limits(path, {1}, per_user=1, shared=1).reserve(-100, 1, 2)
+            limits = Limits(path, {1}, per_user=1, shared=1, team_chat_id=-200, team_per_user=2, team_shared=3)
+            self.assertEqual(limits.remaining(2, -100), (0, 0))
+            self.assertEqual(limits.remaining(2, -200), (2, 3))
+            self.assertEqual(limits.reserve(-200, 1, 2), "accepted")
+            self.assertEqual(limits.reserve(-200, 2, 2), "accepted")
+            self.assertEqual(limits.reserve(-200, 3, 2), "personal")
+            self.assertEqual(limits.reserve(-200, 4, 3), "accepted")
+            self.assertEqual(limits.reserve(-200, 5, 4), "shared")
+            self.assertEqual(limits.reserve(-200, 6, 1), "accepted")
+            self.assertEqual(limits.remaining(3, -100), (1, 0))
+
 
 class TelegramTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -286,6 +301,22 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
             message["reply_to_message"] = {"message_id": 23, "date": 0, "chat": chat, "from": reply_to,
                                            "text": "Предыдущее сообщение"}
         return Update.de_json({"update_id": message_id, "message": message}, app.bot)
+
+    async def test_team_chat_is_allowed_and_has_its_own_cooldown_and_limits(self):
+        team_chat = {"id": -200, "type": "supergroup"}
+        limits = Limits(self.limits.path, {1}, team_chat_id=team_chat["id"])
+        app, handler, requests = self.application(limits=limits)
+        async with app:
+            with patch.object(handler, "answer", new=AsyncMock(return_value=ONE.url)) as answer:
+                await app.process_update(self.update(app, "/podlodka Вопрос", message_id=1))
+                await app.process_update(self.update(app, "/podlodka Вопрос", message_id=2, chat=team_chat))
+                await app.process_update(self.update(app, "/podlodka Ещё вопрос", message_id=3, chat=team_chat))
+                await app.process_update(self.update(app, "/limits", message_id=4, chat=team_chat))
+                self.assertEqual(answer.await_count, 2)
+        self.assertEqual(requests[2]["text"], TEAM_COOLDOWN)
+        self.assertIn("сегодня — 39", requests[3]["text"])
+        self.assertIn("участников — 199", requests[3]["text"])
+        self.assertEqual(limits.remaining(MEMBER["id"], FORUM["id"]), (9, 99))
 
     async def test_unlisted_chat_never_queries_notebook(self):
         bot = ArchiveBot(Path("unused.json"), "personal", {-10}, self.limits)
