@@ -30,6 +30,12 @@ INSTRUCTIONS = (
     "Отвечай на языке вопроса по архиву опубликованных выпусков. "
     "Выбирай структуру и степень подробности под вопрос: где уместно, ответь коротко. "
     "Опирайся на источники и цитируй их. Если данных не хватает для уверенного ответа, скажи об этом. "
+    "Если в подобранных фрагментах мало данных, опиши, чего не хватает для ответа. "
+    "О правах доступа к файлам сообщает приложение. "
+    "Для статистики укажи период и метод подсчёта. Называй итог точным для заявленного периода, "
+    "только если можешь проверить каждый входящий в него выпуск. При частичном охвате опиши "
+    "проверенную выборку или приведи подтверждённые примеры. При подсчёте участия ведущих "
+    "учитывай только явное подтверждение их роли в конкретном выпуске. "
     "Используй Markdown, если он помогает читать. "
     "Если делишь ответ на разделы, начни каждый заголовок с одного эмодзи по теме раздела. "
     "Если упоминаешь конкретный выпуск, обозначь его как [[episode:496]], подставив реальный номер. "
@@ -62,6 +68,10 @@ class Episode:
 class Catalog:
     notebook_id: str
     sources: dict[str, tuple[Episode, ...]]
+
+    @property
+    def episodes(self) -> dict[int, Episode]:
+        return {episode.number: episode for group in self.sources.values() for episode in group}
 
     @staticmethod
     def _notebook_id(data: dict) -> str:
@@ -124,6 +134,7 @@ def ask_notebook(profile: str, catalog: Catalog, question: str, *, audience: Aud
         today = datetime.now(ZoneInfo("Asia/Nicosia")).date()
         prompt = (
             f"{AUDIENCE_CONTEXT[audience]} {INSTRUCTIONS}\n"
+            f"Число выпусков в переданном каталоге — {len(catalog.episodes)}.\n"
             f"Текущая дата: {today.isoformat()}.\n\nВопрос участника:\n{question}"
         )
         return query(
@@ -150,7 +161,6 @@ def ask_notebook(profile: str, catalog: Catalog, question: str, *, audience: Aud
 
 
 def render_answer(result: dict, catalog: Catalog) -> FormattedAnswer:
-    episodes = {episode.number: (episode.title, episode.url)
-                for source in catalog.sources.values() for episode in source}
+    episodes = {number: (episode.title, episode.url) for number, episode in catalog.episodes.items()}
     answer = format_answer(result.get("answer") or "", episodes)
     return answer if answer.text.strip() else FormattedAnswer(NO_EVIDENCE)

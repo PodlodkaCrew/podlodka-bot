@@ -189,7 +189,10 @@ class ArchiveTests(unittest.TestCase):
             ask_notebook("personal", CATALOG, question)
         prompt = query.call_args.args[2]
         self.assertIn("отвечаешь слушателям в публичном чате", prompt)
+        self.assertIn("Число выпусков в переданном каталоге — 2.", prompt)
         self.assertIn("Текущая дата: 2027-01-01.", prompt)
+        self.assertIn("О правах доступа к файлам сообщает приложение", prompt)
+        self.assertIn("только если можешь проверить каждый входящий в него выпуск", prompt)
         self.assertIn("[[episode:496]]", prompt)
         self.assertIn("начни каждый заголовок с одного эмодзи", prompt)
         self.assertNotIn("порекомендовать выпуск", prompt)

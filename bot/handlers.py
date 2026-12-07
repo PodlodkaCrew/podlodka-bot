@@ -97,7 +97,7 @@ def archive_progress(catalog: Catalog | None) -> str:
     if catalog is None:
         return choice(lines)
 
-    episodes = {episode.number: episode for group in catalog.sources.values() for episode in group}
+    episodes = catalog.episodes
     values = {"episodes": russian_count(len(episodes), ("выпуск", "выпуска", "выпусков"))}
     if episodes:
         lines.extend(EPISODE_PROGRESS)
