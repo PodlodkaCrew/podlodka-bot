@@ -43,7 +43,9 @@ def export(source: Path, destination: Path) -> int:
     }
     if not episodes:
         raise ValueError("The catalog has no indexed episodes.")
-    projection = {"notebook": {"url": archive["notebook"]["url"]}, "episodes": episodes}
+    notebook = {key: archive["notebook"][key] for key in ("url", "reader_url", "index_source_ids")
+                if key in archive["notebook"]}
+    projection = {"notebook": notebook, "episodes": episodes}
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=destination.parent, mode="w", encoding="utf-8", delete=False) as fp:
         temp = Path(fp.name)

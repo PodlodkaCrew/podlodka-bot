@@ -36,6 +36,7 @@ INSTRUCTIONS = (
     "только если можешь проверить каждый входящий в него выпуск. При частичном охвате опиши "
     "проверенную выборку или приведи подтверждённые примеры. При подсчёте участия ведущих "
     "учитывай только явное подтверждение их роли в конкретном выпуске. "
+    "Когда в источниках есть указатель архива, используй его для подсчёта и проверки полноты состава. "
     "Используй Markdown, если он помогает читать. "
     "Если делишь ответ на разделы, начни каждый заголовок с одного эмодзи по теме раздела. "
     "Если упоминаешь конкретный выпуск, обозначь его как [[episode:496]], подставив реальный номер. "
@@ -74,8 +75,8 @@ class Catalog:
         return {episode.number: episode for group in self.sources.values() for episode in group}
 
     @staticmethod
-    def _notebook_id(data: dict) -> str:
-        url = urlsplit(data["notebook"]["url"])
+    def _notebook_id(value: str) -> str:
+        url = urlsplit(value)
         if url.scheme != "https" or url.netloc not in {
             "notebook.google.com", "notebooklm.google.com"
         } or not url.path.startswith("/notebook/"):
@@ -86,7 +87,8 @@ class Catalog:
     def read_notebook_url(cls, path: Path) -> str:
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-            notebook_id = cls._notebook_id(data)
+            notebook = data["notebook"]
+            notebook_id = cls._notebook_id(notebook.get("reader_url", notebook["url"]))
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
             raise CatalogUnavailable from error
         return f"https://notebook.google.com/notebook/{notebook_id}"
@@ -95,7 +97,7 @@ class Catalog:
     def read(cls, path: Path) -> "Catalog":
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-            notebook_id = cls._notebook_id(data)
+            notebook_id = cls._notebook_id(data["notebook"]["url"])
             sources: dict[str, list[Episode]] = {}
             for entry in data["episodes"].values():
                 url = urlsplit(entry.get("url") or "")
@@ -119,6 +121,8 @@ class Catalog:
                         episodes.append(episode)
             if not sources:
                 raise ValueError("No indexed episodes")
+            for index_id in data["notebook"].get("index_source_ids", []):
+                sources.setdefault(str(UUID(index_id)), [])
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
             raise CatalogUnavailable from error
         return cls(notebook_id, {source: tuple(episodes) for source, episodes in sources.items()})

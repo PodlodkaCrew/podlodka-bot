@@ -28,6 +28,8 @@ NOTEBOOK = "3e9b9b08-d472-43d1-b22e-9eda67327e16"
 NOTEBOOK_URL = f"https://notebook.google.com/notebook/{NOTEBOOK}"
 SINGLE = "034d26aa-a9b2-4c80-a597-d1469b372b95"
 PAIR = "e9ad320a-faa5-4c75-9e54-055a81075c64"
+INDEX = "9672b29a-1e1f-461d-803b-966c32b35734"
+READER_URL = "https://notebook.google.com/notebook/41ac3684-c157-429f-97ef-c5b9e2d43120"
 ONE = Episode(1, "Первый выпуск", "https://podlodka.io/1")
 TWO = Episode(2, "Второй выпуск", "https://podlodka.io/2")
 CATALOG = Catalog(NOTEBOOK, {SINGLE: (ONE,), PAIR: (ONE, TWO)})
@@ -139,7 +141,7 @@ class ArchiveTests(unittest.TestCase):
             source = Path(directory) / "archive.json"
             target = Path(directory) / "public.json"
             source.write_text(json.dumps({
-                "notebook": {"url": f"https://notebook.google.com/notebook/{NOTEBOOK}"},
+                "notebook": {"url": NOTEBOOK_URL, "index_source_ids": [INDEX], "reader_url": READER_URL},
                 "episodes": {
                     "1": {"number": 1, "title": ONE.title, "url": ONE.url, "duration": "01:39:58",
                           "published_date": "2017-02-26",
@@ -149,7 +151,12 @@ class ArchiveTests(unittest.TestCase):
             }))
             self.assertEqual(export(source, target), 1)
             expected = Episode(ONE.number, ONE.title, ONE.url, duration_seconds=5998, published_year=2017)
-            self.assertEqual(Catalog.read(target), Catalog(NOTEBOOK, {SINGLE: (expected,)}))
+            catalog = Catalog.read(target)
+            self.assertEqual(catalog, Catalog(NOTEBOOK, {SINGLE: (expected,), INDEX: ()}))
+            self.assertEqual(Catalog.read_notebook_url(target), READER_URL)
+            with patch("bot.knowledge.get_client"), patch("bot.knowledge.query") as query:
+                ask_notebook("personal", catalog, "Сколько выпусков в архиве?")
+                self.assertEqual(query.call_args.kwargs["source_ids"], sorted([SINGLE, INDEX]))
             self.assertNotIn("/local", target.read_text())
 
     def test_archive_progress_uses_verified_stats_without_counting_duplicate_sources(self):
